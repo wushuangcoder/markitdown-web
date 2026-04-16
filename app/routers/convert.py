@@ -1,11 +1,13 @@
 import asyncio
 import logging
 import os
+import time
 
 from fastapi import APIRouter, File, Request, UploadFile
 from fastapi.responses import JSONResponse
 
 from app.converter import CONVERT_TIMEOUT, convert_file, convert_url
+from app.metrics import metrics
 from app.models import ConvertData, Response, UrlRequest
 
 logger = logging.getLogger(__name__)
@@ -45,8 +47,11 @@ async def convert_file_endpoint(request: Request, file: UploadFile = File(...)):
 	if len(data) > MAX_FILE_SIZE:
 		return _err413(f"文件超过 {MAX_FILE_SIZE // 1024 // 1024}MB 限制")
 
+	start = time.monotonic()
+	success = False
 	try:
 		content = await convert_file(data, file.filename or "upload")
+		success = True
 	except asyncio.TimeoutError:
 		logger.warning("文件转换超时: filename=%s, timeout=%ss", file.filename, CONVERT_TIMEOUT)
 		return _err408(f"转换超时（超过 {CONVERT_TIMEOUT}s）：{file.filename}")
@@ -54,6 +59,8 @@ async def convert_file_endpoint(request: Request, file: UploadFile = File(...)):
 		logger.exception("文件转换失败: filename=%s", file.filename)
 		reason = str(e).strip().splitlines()[-1] or type(e).__name__
 		return _err500(f"{file.filename} 转换失败：{reason}")
+	finally:
+		metrics.record((time.monotonic() - start) * 1000, success=success)
 
 	logger.info("文件转换成功: filename=%s, size=%d", file.filename, len(data))
 	return Response.ok(ConvertData(content=content, source=file.filename or "upload"))
@@ -61,10 +68,13 @@ async def convert_file_endpoint(request: Request, file: UploadFile = File(...)):
 
 @router.post("/url", response_model=Response, summary="从 URL 获取内容并转换为 Markdown")
 async def convert_url_endpoint(body: UrlRequest):
-	# HttpUrl 对象转字符串
 	url_str = str(body.url)
+
+	start = time.monotonic()
+	success = False
 	try:
 		content = await convert_url(url_str)
+		success = True
 	except asyncio.TimeoutError:
 		logger.warning("URL 转换超时: url=%s, timeout=%ss", url_str, CONVERT_TIMEOUT)
 		return _err408(f"转换超时（超过 {CONVERT_TIMEOUT}s）：{url_str}")
@@ -72,6 +82,8 @@ async def convert_url_endpoint(body: UrlRequest):
 		logger.exception("URL 转换失败: url=%s", url_str)
 		reason = str(e).strip().splitlines()[-1] or type(e).__name__
 		return _err500(f"URL 转换失败：{reason}")
+	finally:
+		metrics.record((time.monotonic() - start) * 1000, success=success)
 
 	logger.info("URL 转换成功: url=%s", url_str)
 	return Response.ok(ConvertData(content=content, source=url_str))
